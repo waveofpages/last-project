@@ -1,0 +1,427 @@
+from pathlib import Path
+
+import joblib
+import pandas as pd
+from sklearn.compose import ColumnTransformer
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.impute import SimpleImputer
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+from sklearn.model_selection import GridSearchCV, train_test_split
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder
+
+
+# 이 스크립트의 위치를 기준으로 데이터 및 모델 파일 경로를 지정합니다.
+SCRIPT_DIR = Path(__file__).resolve().parent
+DATASET_PATH = SCRIPT_DIR.parent / "dataset" / "event_feedback.csv"
+MODEL_PATH = SCRIPT_DIR.parent / "models" / "event_interest_model.joblib"
+
+# 모델 입력값과 예측할 정답값을 지정합니다.
+FEATURES = ["store", "category", "promotion", "price", "search_count"]
+TARGET = "user_interest"
+
+
+# 사용자 평가 데이터를 불러옵니다.
+df = pd.read_csv(DATASET_PATH)
+
+# 필요한 열이 모두 있는지 확인합니다.
+missing_columns = [
+    column for column in FEATURES + [TARGET]
+    if column not in df.columns
+]
+if missing_columns:
+    raise ValueError(f"CSV에 필요한 열이 없습니다: {missing_columns}")
+
+# 가격·검색 횟수·관심 점수를 숫자로 변환합니다.
+for column in ["price", "search_count", "user_interest"]:
+    df[column] = pd.to_numeric(df[column], errors="coerce")
+
+# 정답 점수가 없는 행은 학습에 사용할 수 없어 제거합니다.
+df = df.dropna(subset=FEATURES + [TARGET]).copy()
+
+# 점수는 1~5, 가격과 검색 횟수는 0 이상인 데이터만 사용합니다.
+df = df[
+    df["user_interest"].between(1, 5)
+    & df["price"].ge(0)
+    & df["search_count"].ge(0)
+].copy()
+
+# 데이터의 규모와 주요 변수 분포를 출력해 탐색합니다.
+print("학습에 사용할 평가 데이터 수:", len(df))
+print("\n관심 점수 분포:")
+print(df["user_interest"].describe())
+print("\n행사 종류별 데이터 수:")
+print(df["promotion"].value_counts())
+print("\n카테고리별 데이터 수:")
+print(df["category"].value_counts())
+print("\n결측값:")
+print(df[FEATURES + [TARGET]].isna().sum())
+
+# 학습과 교차검증에 쓸 데이터가 부족하면 중단합니다.
+if len(df) < 30:
+    raise ValueError(
+        "실제 관심도 평가 데이터가 30개 미만입니다. "
+        "사용자 반응을 더 수집한 뒤 실행해 주세요."
+    )
+
+# 입력 데이터 X와 예측할 사용자 관심 점수 y를 분리합니다.
+X = df[FEATURES]
+y = df[TARGET]
+
+# 편의점·카테고리·행사 유형은 범주형으로 처리합니다.
+categorical_pipeline = Pipeline(
+    steps=[
+        ("imputer", SimpleImputer(strategy="most_frequent")),
+        ("onehot", OneHotEncoder(handle_unknown="ignore")),
+    ]
+)
+
+# 가격과 검색 횟수는 숫자형으로 처리합니다.
+numeric_pipeline = Pipeline(
+    steps=[
+        ("imputer", SimpleImputer(strategy="median")),
+    ]
+)
+
+# 입력 열 종류에 따라 다른 전처리를 적용합니다.
+preprocessor = ColumnTransformer(
+    transformers=[
+        (
+            "categorical",
+            categorical_pipeline,
+            ["store", "category", "promotion"],
+        ),
+        (
+            "numeric",
+            numeric_pipeline,
+            ["price", "search_count"],
+        ),
+    ]
+)
+
+# 전처리와 회귀 모델을 하나의 파이프라인으로 연결합니다.
+pipeline = Pipeline(
+    steps=[
+        ("preprocessor", preprocessor),
+        (
+            "model",
+            RandomForestRegressor(random_state=42, n_jobs=-1),
+        ),
+    ]
+)
+
+# 테스트 데이터는 최종 평가를 위해 따로 남겨둡니다.
+X_train, X_test, y_train, y_test = train_test_split(
+    X,
+    y,
+    test_size=0.2,
+    random_state=42,
+)
+
+# 학습 데이터 안에서 하이퍼파라미터 조합을 비교합니다.
+parameter_grid = {
+    "model__n_estimators": [100, 200],
+    "model__max_depth": [None, 10, 20],
+    "model__min_samples_leaf": [1, 2, 4],
+}
+
+# 5겹 교차검증으로 R²가 높은 모델을 선택합니다.
+grid_search = GridSearchCV(
+    estimator=pipeline,
+    param_grid=parameter_grid,
+    scoring="r2",
+    cv=5,
+    n_jobs=-1,
+)
+grid_search.fit(X_train, y_train)
+
+# 교차검증 결과가 가장 좋은 모델을 테스트 데이터에서 평가합니다.
+best_model = grid_search.best_estimator_
+predictions = best_model.predict(X_test)
+
+rmse = mean_squared_error(y_test, predictions) ** 0.5
+mae = mean_absolute_error(y_test, predictions)
+r2 = r2_score(y_test, predictions)
+
+# 관심 점수 예측이 실제 점수에서 0.5점 이내인 비율도 계산합니다.
+within_half_point = (
+    (abs(y_test.to_numpy() - predictions) <= 0.5).mean()
+)
+
+print("\n선택된 하이퍼파라미터:")
+print(grid_search.best_params_)
+print("\n테스트 데이터 평가 결과:")
+print("RMSE:", round(rmse, 3), "점")
+print("MAE:", round(mae, 3), "점")
+print("R²:", round(r2, 3))
+print("실제 평가와 0.5점 이내인 비율:", f"{within_half_point:.1%}")
+
+# 0.80은 목표치로 확인하고 실제 평가 결과를 그대로 보고합니다.
+if r2 >= 0.80:
+    print("테스트 R²가 0.80 이상입니다.")
+else:
+    print(
+        "테스트 R²가 0.80 미만입니다. "
+        "실제 사용자 반응 데이터를 더 모으고 입력 특성을 점검해 주세요."
+    )
+
+# 전처리와 모델이 포함된 파이프라인을 joblib으로 저장합니다.
+MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
+joblib.dump(
+    {
+        "model": best_model,
+        "features": FEATURES,
+        "target": TARGET,
+    },
+    MODEL_PATH,
+)
+
+print("\n모델 저장 위치:", MODEL_PATH)
+
+
+from datetime import date
+import json
+from pathlib import Path
+
+import joblib
+import pandas as pd
+
+
+# 데이터, 모델, 개인 검색 기록 파일의 경로입니다.
+SCRIPT_DIR = Path(__file__).resolve().parent
+EVENTS_PATH = SCRIPT_DIR.parent / "dataset" / "events.csv"
+MODEL_PATH = SCRIPT_DIR.parent / "models" / "event_interest_model.joblib"
+HISTORY_PATH = SCRIPT_DIR.parent / "user_category_history.json"
+
+# 자연어 표현과 데이터에 저장된 카테고리를 연결합니다.
+CATEGORY_KEYWORDS = {
+    "건과일": ["건과일", "말린과일", "말린 과일", "건망고", "건바나나"],
+    "음료": ["음료", "마실 것", "마실거", "탄산수", "물", "커피", "주스"],
+    "과자": ["과자", "스낵", "감자칩", "초코"],
+    "유제품": ["유제품", "요거트", "요구르트", "우유", "치즈"],
+    "라면": ["라면", "컵라면"],
+    "도시락": ["도시락", "김밥", "주먹밥"],
+}
+
+
+def normalize(text):
+    # 검색할 때 공백과 영문 대소문자 차이를 무시합니다.
+    return "".join(str(text).lower().split())
+
+
+def find_category(query):
+    # 자연어 입력에서 알려진 카테고리나 관련 표현을 찾습니다.
+    normalized_query = normalize(query)
+
+    for category, keywords in CATEGORY_KEYWORDS.items():
+        for word in [category] + keywords:
+            if normalize(word) in normalized_query:
+                return category
+
+    return None
+
+
+def load_history():
+    # 이전 검색 횟수가 저장되어 있으면 불러옵니다.
+    if not HISTORY_PATH.exists():
+        return {}
+
+    try:
+        with open(HISTORY_PATH, "r", encoding="utf-8") as file:
+            history = json.load(file)
+
+        return history if isinstance(history, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_history(history):
+    # 검색 기록을 다음 실행에서도 사용할 수 있도록 JSON으로 저장합니다.
+    with open(HISTORY_PATH, "w", encoding="utf-8") as file:
+        json.dump(history, file, ensure_ascii=False, indent=2)
+
+
+def get_active_events(events):
+    # 행사 종료일이 오늘보다 이전인 이벤트를 제외합니다.
+    today = date.today().isoformat()
+    active = events.copy()
+
+    if "valid_from" in active.columns:
+        active = active[
+            active["valid_from"].isna()
+            | (active["valid_from"].astype(str) <= today)
+        ]
+
+    if "valid_to" in active.columns:
+        active = active[
+            active["valid_to"].isna()
+            | (active["valid_to"].astype(str) >= today)
+        ]
+
+    return active
+
+
+def predict_interest(model, events, search_count):
+    # 각 행사에 현재 사용자의 카테고리 검색 횟수를 붙입니다.
+    model_input = events[
+        ["store", "category", "promotion", "price"]
+    ].copy()
+    model_input["search_count"] = search_count
+
+    # 저장된 회귀 모델로 행사별 관심 점수를 예측합니다.
+    events = events.copy()
+    events["predicted_interest"] = model.predict(model_input)
+
+    # 관심 점수는 학습 데이터의 1~5점 척도 범위로 제한합니다.
+    events["predicted_interest"] = events["predicted_interest"].clip(1, 5)
+
+    return events
+
+
+def print_events(events, model, history, title):
+    # 추천할 행사가 없으면 안내하고 종료합니다.
+    if events.empty:
+        print(f"\n{title}: 해당하는 진행 중 행사가 없습니다.")
+        return
+
+    # 결과의 카테고리별 검색 기록을 모델 입력에 사용합니다.
+    events = events.copy()
+    events["predicted_interest"] = 0.0
+
+    for category in events["category"].dropna().unique():
+        category_mask = events["category"] == category
+        search_count = int(history.get(category, 0))
+
+        events.loc[category_mask] = predict_interest(
+            model,
+            events.loc[category_mask],
+            search_count,
+        )
+
+    # 예측 관심도가 높은 행사부터 보여줍니다.
+    events = events.sort_values(
+        by=["predicted_interest", "price"],
+        ascending=[False, True],
+    )
+
+    print(f"\n{title}")
+    for store, store_events in events.groupby("store", sort=True):
+        print(f"\n[{store}] 편의점")
+
+        for _, event in store_events.iterrows():
+            print(
+                f"- {event['product_name']}: "
+                f"{event['promotion']}, "
+                f"{int(event['price']):,}원 "
+                f"(관심도 예측 {event['predicted_interest']:.2f}/5)"
+            )
+
+
+def main():
+    # 학습된 모델이 없으면 먼저 모델 생성 코드를 실행하도록 안내합니다.
+    if not MODEL_PATH.exists():
+        print("저장된 행사 추천 모델이 없습니다.")
+        print("먼저 아래 명령으로 모델을 학습해 주세요:")
+        print("python assignment/train_event_model.py")
+        return
+
+    # 모델 파일과 행사 데이터가 있는지 확인합니다.
+    if not EVENTS_PATH.exists():
+        print(f"행사 데이터 파일을 찾을 수 없습니다: {EVENTS_PATH}")
+        return
+
+    # 학습 때 저장한 회귀 모델을 불러옵니다.
+    artifact = joblib.load(MODEL_PATH)
+    model = artifact["model"]
+
+    # 현재 행사 정보를 불러오고 숫자형 가격으로 변환합니다.
+    events = pd.read_csv(EVENTS_PATH)
+    events["price"] = pd.to_numeric(events["price"], errors="coerce")
+    events = events.dropna(
+        subset=["store", "category", "product_name", "promotion", "price"]
+    ).copy()
+
+    # 현재 진행 중인 행사만 검색 대상에 포함합니다.
+    events = get_active_events(events)
+
+    # 검색 이력을 불러옵니다.
+    history = load_history()
+
+    print("편의점 행사 검색 및 맞춤 추천")
+    print("예시: 건과일 행사 / 건망고 / CU 음료 행사")
+    print("※ 행사 정보는 데이터에 기록된 수집 시점 기준입니다.")
+
+    # 사용자가 자연어로 찾고 싶은 행사나 상품을 입력합니다.
+    query = input("\n검색어를 입력하세요: ").strip()
+
+    if not query:
+        print("검색어를 입력해 주세요.")
+        return
+
+    # 입력어에서 카테고리를 먼저 파악합니다.
+    category = find_category(query)
+
+    if category:
+        # 카테고리를 인식하면 해당 카테고리 행사를 검색합니다.
+        results = events[
+            events["category"].astype(str).map(normalize)
+            == normalize(category)
+        ].copy()
+
+        # 자연어 검색 횟수를 누적해 맞춤 추천에 사용합니다.
+        history[category] = int(history.get(category, 0)) + 1
+        save_history(history)
+    else:
+        # 카테고리를 못 찾으면 상품명·행사명·편의점명에서 검색합니다.
+        searchable = (
+            events["product_name"].astype(str)
+            + " "
+            + events["promotion"].astype(str)
+            + " "
+            + events["store"].astype(str)
+            + " "
+            + events["category"].astype(str)
+        )
+
+        query_normalized = normalize(query)
+        results = events[
+            searchable.map(normalize).str.contains(
+                query_normalized,
+                regex=False,
+            )
+        ].copy()
+
+    # 검색 결과를 편의점별로 표시합니다.
+    if category:
+        print(f"\n검색 카테고리: {category}")
+
+    print_events(results, model, history, "검색 결과")
+
+    # 가장 많이 검색한 카테고리의 행사도 별도로 추천합니다.
+    if history:
+        favorite_category = max(history, key=history.get)
+        favorite_events = events[
+            events["category"].astype(str).map(normalize)
+            == normalize(favorite_category)
+        ].copy()
+
+        print(
+            f"\n가장 자주 검색한 카테고리: {favorite_category} "
+            f"({history[favorite_category]}회)"
+        )
+        print_events(
+            favorite_events,
+            model,
+            history,
+            "자주 찾은 카테고리 행사 추천",
+        )
+    else:
+        print("\n검색 기록이 없어 맞춤 카테고리 추천은 아직 없습니다.")
+
+
+if __name__ == "__main__":
+    main()
+
+pip install pandas scikit-learn joblib
+python assignment/train_event_model.py
+python assignment/event_app.py
